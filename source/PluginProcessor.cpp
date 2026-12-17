@@ -49,6 +49,7 @@ SwellformProcessor::SwellformProcessor()
     compressorParam = apvts.getRawParameterValue (ParamIDs::compressor);
     blendParam      = apvts.getRawParameterValue (ParamIDs::blend);
     volumeParam     = apvts.getRawParameterValue (ParamIDs::volume);
+    polyParam       = apvts.getRawParameterValue (ParamIDs::poly);
     triggerParam    = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ParamIDs::trigger));
     jassert (triggerParam != nullptr);
 
@@ -101,6 +102,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwellformProcessor::createPa
 
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::trigger, 1 }, "Trigger", false));
 
+    // Added after the step-1 parameters so existing parameter indices stay the same for hosts.
+    layout.add (std::make_unique<AudioParameterBool> (
+        ParameterID { ParamIDs::poly, 1 }, "Poly", false,
+        AudioParameterBoolAttributes().withStringFromValueFunction ([] (bool on, int) { return on ? String ("Poly") : String ("Mono"); })));
+
     return layout;
 }
 
@@ -129,6 +135,7 @@ swell::EngineParams SwellformProcessor::readParams() const
     p.continuous   = continuousParam->load() > 0.5f;
     p.compressorOn = compressorParam->load() > 0.5f;
     p.blend        = blendParam->load() * 0.01f;
+    p.poly         = polyParam->load() > 0.5f;
 
     const float volDb = volumeParam->load();
     p.outputGain = volDb <= kMinVolumeDb ? 0.0f : juce::Decibels::decibelsToGain (volDb);
@@ -162,7 +169,7 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     auto* const* channels = buffer.getArrayOfWritePointers();
     const int numSamples = buffer.getNumSamples();
 
-    // Sample-accurate MIDI note-on triggering.
+    // Sample-accurate MIDI note-on triggering. In Poly mode a note only restarts its own bands.
     int position = 0;
     for (const auto metadata : midi)
     {
@@ -177,7 +184,7 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
             updateDisplayLevel();
             position = eventPos;
         }
-        engine.trigger();
+        engine.triggerNote (message.getNoteNumber());
     }
 
     if (position < numSamples)

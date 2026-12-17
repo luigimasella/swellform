@@ -17,6 +17,7 @@ namespace ParamIDs
     inline constexpr auto blend       = "blend";
     inline constexpr auto volume      = "volume";
     inline constexpr auto trigger     = "trigger";
+    inline constexpr auto poly        = "poly";
 }
 
 class SwellformProcessor final : public juce::AudioProcessor,
@@ -76,6 +77,7 @@ private:
     std::atomic<float>* compressorParam = nullptr;
     std::atomic<float>* blendParam = nullptr;
     std::atomic<float>* volumeParam = nullptr;
+    std::atomic<float>* polyParam = nullptr;
     juce::AudioParameterBool* triggerParam = nullptr;
 
     bool lastTriggerState = false;

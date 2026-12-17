@@ -49,9 +49,12 @@ public:
     static constexpr float kFixedSensitivity = 0.5f;   // used when Attack or Decay is off
     static constexpr float kRiseRatio = 1.5f;          // +3.5 dB within the band's rise window fires
     static constexpr float kRiseRearmRatio = 1.1f;
-    static constexpr float kSilenceRearmDb = -9.0f;    // below threshold - 9 dB: band is quiet
+    static constexpr float kSilenceRearmDb = -9.0f;    // below threshold - 9 dB: band may fire again from below
+    static constexpr float kParkDb = -40.0f;           // below threshold - 40 dB: band is silent, park it
     static constexpr int kHistorySlots = 64;           // fast-envelope history, one slot per ~1 ms
     static constexpr int kCoincidentBands = 5;         // rising bands needed at once to count as a pluck
+    static constexpr float kTotalRiseRatio = 1.4f;     // or the whole spectrum rising by ~3 dB
+    static constexpr int kTotalRiseLagSlots = 15;      // ... within ~15 ms
     static constexpr double kOnsetWindowMs = 60.0;     // after a pluck, rising bands may fire for this long
 
     /** Bandwidth x spacing products (Q * 2 * log-spacing). Larger = narrower bands, more ringing. */
@@ -115,6 +118,7 @@ public:
         historyTick = 0;
         historyPos = 0;
         onsetWindow = 0;
+        totalHistory.fill (0.0f);
         if (! keepPendingTriggers)
             pendingTriggerAll = false;
     }
@@ -335,6 +339,7 @@ private:
         const float db = kMaxThresholdDb + sens * (kMinThresholdDb - kMaxThresholdDb);
         threshold = dbToGain (db);
         silenceRearm = dbToGain (db + kSilenceRearmDb);
+        parkLevel = dbToGain (db + kParkDb);
     }
 
     /** Gain a quiet band waits at: closed if there is an attack to swell, open if the attack is off. */
@@ -360,15 +365,18 @@ private:
         const float ready = readyLevel();
         float weighted = 0.0f, energy = 0.0f, gainSum = 0.0f;
 
-        // Pass 1: detection. A band that rises on its own is not enough to fire (two
-        // partials beating in one band would retrigger it all the time): rising bands
-        // fire only around a pluck, i.e. when several bands rise together or the
-        // broadband detector has just fired. Bands coming out of silence always fire.
+        // Pass 1: detection. A band that is still sounding only restarts around a pluck:
+        // when the spectrum as a whole jumps, several bands rise together, or the
+        // broadband detector has just fired. Vibrato, beating partials and a tail
+        // dipping in and out of the threshold do none of these, so a held note keeps
+        // its envelope. A silent (parked) band restarts as soon as it crosses the threshold.
         int rising = 0;
+        float total = 0.0f;
         for (int k = 0; k < numBands; ++k)
         {
             auto& b = bands[(size_t) k];
             const float fast = fastEnv[(size_t) k];
+            total += fast;
 
             if (writeHistory)
                 b.history[(size_t) historyPos] = fast;
@@ -378,27 +386,32 @@ private:
                 --b.holdOff;
 
             if (fast < silenceRearm)
-            {
                 b.armed = true;
-                // Nothing playing in this band: park it so the next note starts from the
-                // beginning of its envelope straight away, before any detection is needed.
-                if (! b.parked && ! continuous && b.holdOff == 0)
-                {
-                    b.parked = true;
-                    b.env.reset();
-                }
+
+            // Nothing left in this band: park it so the next note starts from the
+            // beginning of its envelope straight away, before any detection is needed.
+            if (fast < parkLevel && ! b.parked && ! continuous && b.holdOff == 0)
+            {
+                b.parked = true;
+                b.env.reset();
             }
 
             const float rise = fast / std::max (before, 1.0e-9f);
             if (rise < kRiseRearmRatio)
                 b.riseArmed = true;
 
-            b.risingNow = b.riseArmed && b.holdOff == 0 && fast > threshold && rise > kRiseRatio;
-            b.fromSilence = b.armed && b.holdOff == 0 && fast > threshold;
+            const bool canFire = b.holdOff == 0 && fast > threshold;
+            b.risingNow = canFire && b.riseArmed && rise > kRiseRatio;
+            b.fromSilence = canFire && b.armed;
             rising += b.risingNow ? 1 : 0;
         }
 
-        if (rising >= kCoincidentBands || pendingOnsetHint)
+        if (writeHistory)
+            totalHistory[(size_t) historyPos] = total;
+        const float totalBefore = totalHistory[(size_t) ((historyPos - kTotalRiseLagSlots + kHistorySlots) % kHistorySlots)];
+        const bool spectrumJump = total > kTotalRiseRatio * totalBefore && total > threshold;
+
+        if (spectrumJump || rising >= kCoincidentBands || pendingOnsetHint)
             onsetWindow = onsetWindowTicks;
         pendingOnsetHint = false;
         const bool windowOpen = onsetWindow > 0;
@@ -414,7 +427,9 @@ private:
             bool fire = all || b.pendingTrigger;
             b.pendingTrigger = false;
 
-            if (! fire && (b.fromSilence || (windowOpen && b.risingNow)))
+            const bool silentStart = b.parked && b.fromSilence;
+            const bool pluck = windowOpen && (b.risingNow || b.fromSilence);
+            if (! fire && (silentStart || pluck))
             {
                 fire = true;
                 ++onsetCount;
@@ -461,7 +476,8 @@ private:
     std::array<Band, kMaxBands> bands {};
 
     float openness = 0.0f, opennessInc = 0.0f, declickCoeff = 0.0f;
-    float threshold = 0.0f, silenceRearm = 0.0f, userSensitivity = 0.5f;
+    float threshold = 0.0f, silenceRearm = 0.0f, parkLevel = 0.0f, userSensitivity = 0.5f;
+    std::array<float, kHistorySlots> totalHistory {};
     double attackMs = 300.0, decayMs = AttackDecayEnvelope::kMaxTimeMs;
     bool continuous = false, pendingTriggerAll = false;
     int tick = 0, onsetCount = 0, historyTick = 0, historyPos = 0, historyStepTicks = 3;

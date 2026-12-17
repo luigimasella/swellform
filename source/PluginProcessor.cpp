@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 
 namespace
 {
@@ -65,8 +66,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwellformProcessor::createPa
     AudioProcessorValueTreeState::ParameterLayout layout;
 
     const auto percent = AudioParameterFloatAttributes()
-                             .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; })
-                             .withLabel ("%");
+                             .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; });
 
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::sensitivity, 1 }, "Sens",
                                                        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f, percent));
@@ -97,7 +97,6 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwellformProcessor::createPa
     layout.add (std::make_unique<AudioParameterFloat> (
         ParameterID { ParamIDs::volume, 1 }, "Volume", volumeRange, 0.0f,
         AudioParameterFloatAttributes()
-            .withLabel ("dB")
             .withStringFromValueFunction ([] (float v, int) { return v <= kMinVolumeDb ? String ("-inf dB") : String (v, 1) + " dB"; })));
 
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::trigger, 1 }, "Trigger", false));
@@ -156,6 +155,9 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     }
     lastTriggerState = triggerNow;
 
+    if (uiTriggerRequest.exchange (false))
+        engine.trigger();
+
     const int numChannels = juce::jmin (numIn, numOut);
     auto* const* channels = buffer.getArrayOfWritePointers();
     const int numSamples = buffer.getNumSamples();
@@ -172,6 +174,7 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         if (eventPos > position)
         {
             engine.process (channels, numChannels, position, eventPos - position);
+            updateDisplayLevel();
             position = eventPos;
         }
         engine.trigger();
@@ -179,6 +182,14 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 
     if (position < numSamples)
         engine.process (channels, numChannels, position, numSamples - position);
+    updateDisplayLevel();
+}
+
+void SwellformProcessor::updateDisplayLevel() noexcept
+{
+    const float level = engine.getEnvelope().getLevel();
+    if (level > envelopeDisplayLevel.load (std::memory_order_relaxed))
+        envelopeDisplayLevel.store (level, std::memory_order_relaxed);
 }
 
 void SwellformProcessor::timerCallback()
@@ -189,7 +200,7 @@ void SwellformProcessor::timerCallback()
 
 juce::AudioProcessorEditor* SwellformProcessor::createEditor()
 {
-    return new juce::GenericAudioProcessorEditor (*this);
+    return new SwellformEditor (*this);
 }
 
 void SwellformProcessor::getStateInformation (juce::MemoryBlock& destData)

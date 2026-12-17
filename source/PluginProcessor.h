@@ -52,6 +52,14 @@ public:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
+    //== Editor helpers (lock-free, callable from the message thread) ==========
+    /** Fire the envelope from the UI footswitch (picked up at the next audio block). */
+    void requestTrigger() noexcept { uiTriggerRequest.store (true); }
+    /** Total number of envelope triggers so far (plucks, MIDI, manual). */
+    int getTriggerCount() const noexcept { return engine.getTriggerCount(); }
+    /** Highest envelope level since the last call, for the scope. */
+    float popEnvelopeDisplayLevel() noexcept { return envelopeDisplayLevel.exchange (0.0f); }
+
     juce::AudioProcessorValueTreeState apvts;
 
 private:
@@ -72,6 +80,10 @@ private:
 
     bool lastTriggerState = false;
     std::atomic<bool> triggerConsumed { false };
+    std::atomic<bool> uiTriggerRequest { false };
+    std::atomic<float> envelopeDisplayLevel { 0.0f };
+
+    void updateDisplayLevel() noexcept;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SwellformProcessor)
 };

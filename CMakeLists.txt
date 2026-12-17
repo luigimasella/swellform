@@ -52,7 +52,11 @@ if(SWELLFORM_BUILD_PLUGIN)
 
     target_sources(Swellform PRIVATE
         source/PluginProcessor.cpp
-        source/PluginProcessor.h)
+        source/PluginProcessor.h
+        source/PluginEditor.cpp
+        source/PluginEditor.h
+        source/ui/Theme.h
+        source/ui/Widgets.h)
 
     target_compile_definitions(Swellform PUBLIC
         JUCE_WEB_BROWSER=0

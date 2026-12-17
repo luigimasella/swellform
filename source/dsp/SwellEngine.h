@@ -214,7 +214,17 @@ public:
             }
 
             if (polyRunning)
-                poly.processFrame (pre, polyWet, nch);
+            {
+                // Poly's band detectors listen to the undelayed (compressed) input, so with
+                // lookahead their envelopes also close before the pick reaches the output.
+                float detectPre[PolyEnvelopeBank::kMaxChannels] {};
+                for (int ch = 0; ch < nch; ++ch)
+                {
+                    const float now = channels[ch][i];
+                    detectPre[ch] = now + cm * (SoftCompressor::saturate (now * compGain) - now);
+                }
+                poly.processFrame (pre, polyWet, nch, detectPre);
+            }
 
             for (int ch = 0; ch < nch; ++ch)
             {

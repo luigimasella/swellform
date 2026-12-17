@@ -108,8 +108,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwellformProcessor::createPa
         ParameterID { ParamIDs::poly, 1 }, "Poly", false,
         AudioParameterBoolAttributes().withStringFromValueFunction ([] (bool on, int) { return on ? String ("Poly") : String ("Mono"); })));
 
-    // Audio-path delay so the envelope can close before the pick transient arrives.
-    // Reported to the host as latency, so it is not automatable.
+    // Audio-path delay (Mono mode; Poly always uses 10 ms) so the envelope can close
+    // before the pick transient arrives. Reported to the host as latency, so it is not automatable.
     layout.add (std::make_unique<AudioParameterFloat> (
         ParameterID { ParamIDs::lookahead, 1 }, "Lookahead",
         NormalisableRange<float> (0.0f, (float) swell::SwellEngine::kMaxLookaheadMs, 0.1f), 5.0f,
@@ -223,7 +223,11 @@ int SwellformProcessor::lookaheadSamplesForCurrentRate() const
     const double sr = getSampleRate();
     if (sr <= 0.0)
         return 0;
-    return juce::roundToInt (lookaheadParam->load() * 0.001 * sr);
+    // Mono uses the Lookahead setting; Poly's band filters respond more slowly, so it
+    // always uses the maximum. The host is told about the change in latency.
+    const bool polyOn = polyParam->load() > 0.5f;
+    const double ms = polyOn ? swell::SwellEngine::kMaxLookaheadMs : (double) lookaheadParam->load();
+    return juce::roundToInt (ms * 0.001 * sr);
 }
 
 void SwellformProcessor::applyLookaheadIfChanged()

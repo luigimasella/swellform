@@ -18,6 +18,7 @@ namespace ParamIDs
     inline constexpr auto volume      = "volume";
     inline constexpr auto trigger     = "trigger";
     inline constexpr auto poly        = "poly";
+    inline constexpr auto lookahead   = "lookahead";
 }
 
 class SwellformProcessor final : public juce::AudioProcessor,
@@ -78,6 +79,7 @@ private:
     std::atomic<float>* blendParam = nullptr;
     std::atomic<float>* volumeParam = nullptr;
     std::atomic<float>* polyParam = nullptr;
+    std::atomic<float>* lookaheadParam = nullptr;
     juce::AudioParameterBool* triggerParam = nullptr;
 
     bool lastTriggerState = false;
@@ -86,6 +88,13 @@ private:
     std::atomic<float> envelopeDisplayLevel { 0.0f };
 
     void updateDisplayLevel() noexcept;
+
+    // Lookahead / latency. The message thread (timer) owns setLatencySamples; the
+    // audio thread picks the new delay up from requestedLookahead.
+    int lookaheadSamplesForCurrentRate() const;
+    void applyLookaheadIfChanged();
+    std::atomic<int> requestedLookahead { 0 };
+    int reportedLookahead = -1;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SwellformProcessor)
 };

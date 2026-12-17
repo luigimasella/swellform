@@ -89,7 +89,8 @@ if(SWELLFORM_BUILD_TESTS)
         tests/EnvelopeTests.cpp
         tests/OnsetDetectorTests.cpp
         tests/EngineTests.cpp
-        tests/PolyTests.cpp)
+        tests/PolyTests.cpp
+        tests/DetectionSpeedTests.cpp)
     target_link_libraries(swellform_tests PRIVATE swellform_dsp Catch2::Catch2WithMain)
 
     enable_testing()

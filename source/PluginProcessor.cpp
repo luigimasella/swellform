@@ -50,6 +50,7 @@ SwellformProcessor::SwellformProcessor()
     blendParam      = apvts.getRawParameterValue (ParamIDs::blend);
     volumeParam     = apvts.getRawParameterValue (ParamIDs::volume);
     polyParam       = apvts.getRawParameterValue (ParamIDs::poly);
+    lookaheadParam  = apvts.getRawParameterValue (ParamIDs::lookahead);
     triggerParam    = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ParamIDs::trigger));
     jassert (triggerParam != nullptr);
 
@@ -107,6 +108,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwellformProcessor::createPa
         ParameterID { ParamIDs::poly, 1 }, "Poly", false,
         AudioParameterBoolAttributes().withStringFromValueFunction ([] (bool on, int) { return on ? String ("Poly") : String ("Mono"); })));
 
+    // Audio-path delay so the envelope can close before the pick transient arrives.
+    // Reported to the host as latency, so it is not automatable.
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { ParamIDs::lookahead, 1 }, "Lookahead",
+        NormalisableRange<float> (0.0f, (float) swell::SwellEngine::kMaxLookaheadMs, 0.1f), 5.0f,
+        AudioParameterFloatAttributes()
+            .withAutomatable (false)
+            .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " ms"; })));
+
     return layout;
 }
 
@@ -114,6 +124,12 @@ void SwellformProcessor::prepareToPlay (double sampleRate, int)
 {
     engine.prepare (sampleRate);
     engine.setParams (readParams(), true);
+
+    const int lookahead = lookaheadSamplesForCurrentRate();
+    engine.setLookaheadSamples (lookahead);
+    requestedLookahead.store (lookahead);
+    reportedLookahead = lookahead;
+    setLatencySamples (lookahead);
     lastTriggerState = triggerParam->get();
 }
 
@@ -152,6 +168,9 @@ void SwellformProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         buffer.clear (ch, 0, buffer.getNumSamples());
 
     engine.setParams (readParams());
+
+    if (const int lookahead = requestedLookahead.load(); lookahead != engine.getLookaheadSamples())
+        engine.setLookaheadSamples (lookahead);
 
     // Manual trigger: fire on the rising edge; the message-thread timer resets the button.
     const bool triggerNow = triggerParam->get();
@@ -199,8 +218,28 @@ void SwellformProcessor::updateDisplayLevel() noexcept
         envelopeDisplayLevel.store (level, std::memory_order_relaxed);
 }
 
+int SwellformProcessor::lookaheadSamplesForCurrentRate() const
+{
+    const double sr = getSampleRate();
+    if (sr <= 0.0)
+        return 0;
+    return juce::roundToInt (lookaheadParam->load() * 0.001 * sr);
+}
+
+void SwellformProcessor::applyLookaheadIfChanged()
+{
+    const int lookahead = lookaheadSamplesForCurrentRate();
+    if (lookahead == reportedLookahead || getSampleRate() <= 0.0)
+        return;
+    reportedLookahead = lookahead;
+    requestedLookahead.store (lookahead);
+    setLatencySamples (lookahead); // notifies the host so it re-compensates
+}
+
 void SwellformProcessor::timerCallback()
 {
+    applyLookaheadIfChanged();
+
     if (triggerConsumed.exchange (false) && triggerParam->get())
         triggerParam->setValueNotifyingHost (0.0f);
 }

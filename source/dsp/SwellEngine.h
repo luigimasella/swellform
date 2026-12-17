@@ -7,8 +7,10 @@
 #include "SoftCompressor.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <vector>
 
 namespace swell
 {
@@ -39,12 +41,20 @@ struct EngineParams
                    (band split; each band detects its own onsets and runs its own envelope)
 
     Switching modes crossfades the two wet paths over kParamRampMs.
+
+    Lookahead: the onset detector and compressor side-chain see the undelayed
+    input, while the audio path (dry and wet) is delayed by the lookahead, so the
+    envelope has already reset to zero when the pick transient reaches the VCA.
+    Manual and MIDI triggers are delayed by the same amount so they stay aligned
+    with the (latency-compensated) audio. Poly's band bank runs on the delayed
+    audio and does its own detection there.
 */
 class SwellEngine
 {
 public:
     static constexpr double kParamRampMs = 20.0;
-    static constexpr double kDeclickMs = 1.0;
+    static constexpr double kDeclickMs = 1.0;       // VCA slew: full scale in 1 ms
+    static constexpr double kMaxLookaheadMs = 10.0;
 
     void prepare (double sampleRate) noexcept
     {
@@ -56,7 +66,14 @@ public:
         compMix.prepare (sampleRate, kParamRampMs);
         polyMix.prepare (sampleRate, kParamRampMs);
         poly.prepare (sampleRate);
-        declickCoeff = onePoleCoeff (kDeclickMs, sampleRate);
+        vcaSlewStep = static_cast<float> (1.0 / (kDeclickMs * 0.001 * sampleRate));
+
+        // Allocation happens here only (prepare is not called on the audio thread).
+        const auto capacity = static_cast<size_t> (std::ceil (kMaxLookaheadMs * 0.001 * sampleRate)) + 2;
+        for (auto& line : delayLines)
+            line.assign (capacity, 0.0f);
+        lookaheadSamples = std::min (lookaheadSamples, static_cast<int> (capacity) - 2);
+
         setParams (params, true);
         reset();
     }
@@ -69,7 +86,20 @@ public:
         poly.reset();
         polyRunning = false;
         vcaGain = 0.0f;
+        for (auto& line : delayLines)
+            std::fill (line.begin(), line.end(), 0.0f);
+        writePos = 0;
+        numPending = 0;
     }
+
+    /** Audio-path delay in samples (0 .. kMaxLookaheadMs). Call prepare() first. */
+    void setLookaheadSamples (int samples) noexcept
+    {
+        const int capacity = static_cast<int> (delayLines[0].size());
+        lookaheadSamples = capacity > 2 ? std::clamp (samples, 0, capacity - 2) : 0;
+    }
+
+    int getLookaheadSamples() const noexcept { return lookaheadSamples; }
 
     void setParams (const EngineParams& p, bool snap = false) noexcept
     {
@@ -104,16 +134,14 @@ public:
     /** Fire the envelope (manual trigger). In Poly mode this restarts every band. */
     void trigger() noexcept
     {
-        envelope.trigger();
-        poly.triggerAll();
+        schedule (kAllNotes);
         onsetCount.fetch_add (1, std::memory_order_relaxed);
     }
 
     /** MIDI note-on. Mono: restarts the envelope. Poly: restarts only the bands of that note. */
     void triggerNote (int midiNote) noexcept
     {
-        envelope.trigger();
-        poly.triggerNote (midiNote);
+        schedule (midiNote);
         onsetCount.fetch_add (1, std::memory_order_relaxed);
     }
 
@@ -126,6 +154,31 @@ public:
             for (int ch = 0; ch < numChannels; ++ch)
                 detector = std::max (detector, std::abs (channels[ch][i]));
 
+            // Undelayed input feeds the detectors; the audio path uses the delayed copy.
+            const int nch = std::min (numChannels, PolyEnvelopeBank::kMaxChannels);
+            float in[PolyEnvelopeBank::kMaxChannels] {};
+            const int capacity = static_cast<int> (delayLines[0].size());
+            if (capacity > 0)
+            {
+                int readPos = writePos - lookaheadSamples;
+                if (readPos < 0)
+                    readPos += capacity;
+                for (int ch = 0; ch < nch; ++ch)
+                {
+                    auto& line = delayLines[(size_t) ch];
+                    line[(size_t) writePos] = channels[ch][i];
+                    in[ch] = line[(size_t) readPos];
+                }
+                writePos = writePos + 1 < capacity ? writePos + 1 : 0;
+            }
+            else
+            {
+                for (int ch = 0; ch < nch; ++ch)
+                    in[ch] = channels[ch][i];
+            }
+
+            runPendingTriggers();
+
             if (onset.process (detector))
             {
                 envelope.trigger();
@@ -134,7 +187,7 @@ public:
             }
 
             const float env = envelope.process();
-            vcaGain = env + declickCoeff * (vcaGain - env);
+            vcaGain += std::clamp (env - vcaGain, -vcaSlewStep, vcaSlewStep);
 
             const float compGain = compressor.processDetector (detector);
             const float cm = compMix.next();
@@ -149,13 +202,12 @@ public:
             polyRunning = polyNeeded;
 
             // Engine channels are mono or stereo (the plugin only allows those layouts).
-            const int nch = std::min (numChannels, PolyEnvelopeBank::kMaxChannels);
             float pre[PolyEnvelopeBank::kMaxChannels] {};
             float polyWet[PolyEnvelopeBank::kMaxChannels] {};
 
             for (int ch = 0; ch < nch; ++ch)
             {
-                const float dry = channels[ch][i];
+                const float dry = in[ch];
                 const float compressed = SoftCompressor::saturate (dry * compGain);
                 pre[ch] = dry + cm * (compressed - dry);
             }
@@ -165,7 +217,7 @@ public:
 
             for (int ch = 0; ch < nch; ++ch)
             {
-                const float dry = channels[ch][i];
+                const float dry = in[ch];
                 const float monoWet = pre[ch] * vcaGain;
                 const float wet = monoWet + pm * (polyWet[ch] - monoWet);
                 channels[ch][i] = level * (dry + wetAmt * (wet - dry));
@@ -188,7 +240,56 @@ private:
     PolyEnvelopeBank poly;
     LinearSmoother blend, outGain, compMix, polyMix;
     bool polyRunning = false;
-    float declickCoeff = 0.0f, vcaGain = 0.0f;
+    float vcaSlewStep = 1.0f, vcaGain = 0.0f;
+
+    // Lookahead delay (audio path only)
+    std::array<std::vector<float>, PolyEnvelopeBank::kMaxChannels> delayLines;
+    int writePos = 0, lookaheadSamples = 0;
+
+    // Manual / MIDI triggers waiting for the delayed audio to catch up
+    static constexpr int kAllNotes = -1;
+    static constexpr int kMaxPending = 32;
+    struct PendingTrigger { int samplesLeft; int note; };
+    std::array<PendingTrigger, kMaxPending> pending {};
+    int numPending = 0;
+
+    void fire (int note) noexcept
+    {
+        envelope.trigger();
+        if (note == kAllNotes)
+            poly.triggerAll();
+        else
+            poly.triggerNote (note);
+    }
+
+    void schedule (int note) noexcept
+    {
+        if (lookaheadSamples <= 0)
+        {
+            fire (note);
+            return;
+        }
+        if (numPending < kMaxPending)
+            pending[(size_t) numPending++] = { lookaheadSamples, note };
+        else
+            fire (note); // queue full (absurd MIDI density): fire now rather than drop
+    }
+
+    void runPendingTriggers() noexcept
+    {
+        for (int k = 0; k < numPending;)
+        {
+            if (--pending[(size_t) k].samplesLeft <= 0)
+            {
+                fire (pending[(size_t) k].note);
+                pending[(size_t) k] = pending[(size_t) --numPending];
+            }
+            else
+            {
+                ++k;
+            }
+        }
+    }
     std::atomic<int> onsetCount { 0 };
 };
 

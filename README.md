@@ -24,8 +24,9 @@ Core DSP for the Mono and Poly modes, with JUCE's generic parameter editor as th
 | Volume | -inf to +13 dB | Default 0 dB. |
 | Trigger | button | Fires the envelope by hand. MIDI note-on also fires it (sample-accurate). |
 | Poly | Mono / Poly | Poly gives each note its own envelope (see below). Default Mono. |
+| Lookahead | 0–10 ms | Default 5 ms. Delays the audio so the envelope closes *before* the pick reaches the output (no pick "blip" before a swell). Reported to the host as latency, so Reaper compensates. Not automatable. |
 
-Every new note restarts the attack from zero. Detection always runs on the dry input.
+Every new note restarts the attack from zero. Detection always runs on the dry, undelayed input; the onset detector reacts within ~1 ms of a sharp pick, and the VCA closes within 1 ms of a trigger.
 
 ### Poly mode
 

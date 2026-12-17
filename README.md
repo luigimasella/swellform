@@ -10,7 +10,7 @@ pedal manufacturer.
 
 ## Status
 
-Step 1: core DSP for the Mono mode, with JUCE's generic parameter editor as the UI.
+Core DSP for the Mono and Poly modes, with JUCE's generic parameter editor as the UI.
 
 | Parameter | Range | Notes |
 | --- | --- | --- |
@@ -23,8 +23,35 @@ Step 1: core DSP for the Mono mode, with JUCE's generic parameter editor as the 
 | Blend | 0–100 % | Dry/wet, default 100 % wet. |
 | Volume | -inf to +13 dB | Default 0 dB. |
 | Trigger | button | Fires the envelope by hand. MIDI note-on also fires it (sample-accurate). |
+| Poly | Mono / Poly | Poly gives each note its own envelope (see below). Default Mono. |
 
 Every new note restarts the attack from zero. Detection always runs on the dry input.
+
+### Poly mode
+
+Each note you play gets its own envelope, independent of notes already ringing.
+The signal (after the compressor) is analysed by about 80 filter bands, one per
+semitone from D1 (36.7 Hz) to 1 kHz, widening to quarter-octave bands by 4 kHz.
+Each band detects its own onsets and runs its own attack/decay envelope, so a new
+note restarts only the bands of its fundamental and harmonics. The gains are applied
+with two zero-latency notch-filter cascades, so there is no added latency, the
+output is exactly the input when every envelope is fully open, and exactly silent
+when every envelope is closed.
+
+Behaviour that follows the hardware this is inspired by:
+
+- Works best with just one portion of the envelope: Decay at Off for per-note swells,
+  or Attack at Off for per-note fades. With both in use, bubbling, waterfall-like
+  sounds are normal, and more so with SENS high.
+- SENS works over a narrower range (-36 to -66 dB per band) and only matters when
+  both Attack and Decay are in use; otherwise a fixed mid sensitivity is used.
+- The Curve setting is Mono-only; Poly uses the parabolic curve.
+- Continuous Envelope sounds more like cascading filters than tremolo.
+- MIDI note-on restarts only the bands of that note (fundamental and 11 harmonics);
+  the Trigger button restarts all bands.
+
+Switching between Mono and Poly crossfades over 20 ms. Poly costs roughly 3–5 % of
+one CPU core at 48 kHz stereo; the filter bank only runs while Poly is on.
 
 ## Layout
 
@@ -33,6 +60,7 @@ source/dsp/        Plain C++ DSP, no JUCE dependency (unit-tested)
   Envelope.h         attack/decay envelope generator
   OnsetDetector.h    pluck detector (envelope follower + hysteresis + hold-off)
   SoftCompressor.h   input compressor
+  PolyEnvelopeBank.h Poly mode: per-band onset detection and envelopes
   SwellEngine.h      the full signal path
 source/PluginProcessor.*   JUCE plugin wrapper and parameters
 tests/             Catch2 tests

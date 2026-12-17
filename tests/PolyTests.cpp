@@ -321,3 +321,55 @@ TEST_CASE ("Poly decay-only lets a new note's attack through at once", "[poly]")
     }
     REQUIRE (bank.getBandGain (bank.nearestBand (midiToHz (52))) > 0.99f);
 }
+
+namespace
+{
+    /** Harmonic tone, optional vibrato (Hz, cents) starting at vibStartSec, exponential decay. */
+    std::vector<float> sustainedTone (double seconds, int midiNote, float amp, double decaySec,
+                                      double vibHz = 0.0, double vibCents = 0.0, double vibStartSec = 0.0)
+    {
+        std::vector<float> buf ((size_t) (seconds * sr), 0.0f);
+        const double f0 = midiToHz (midiNote);
+        double phase = 0.0;
+        for (size_t i = (size_t) (0.1 * sr); i < buf.size(); ++i)
+        {
+            const double t = (double) i / sr;
+            const double cents = t > vibStartSec ? vibCents * std::sin (twoPi * vibHz * (t - vibStartSec)) : 0.0;
+            phase += twoPi * f0 * std::pow (2.0, cents / 1200.0) / sr;
+            double v = 0.0;
+            for (int h = 1; h <= 6; ++h)
+                v += std::sin (h * phase) / h;
+            buf[i] = (float) (amp * std::exp (-(t - 0.1) / decaySec) * v);
+        }
+        return buf;
+    }
+
+    double rmsDb (const std::vector<float>& v, double fromSec, double toSec)
+    {
+        double e = 0.0;
+        const auto a = (size_t) (fromSec * sr), b = (size_t) (toSec * sr);
+        for (size_t i = a; i < b; ++i)
+            e += (double) v[i] * v[i];
+        return 10.0 * std::log10 (e / (double) (b - a) + 1e-30);
+    }
+}
+
+TEST_CASE ("Poly holds a sustained note through vibrato", "[poly]")
+{
+    const auto in = sustainedTone (5.0, 45, 0.25f, 1.0e6, 5.5, 40.0, 1.0);
+    const auto out = runEngine (in, polyParams (150.0, AttackDecayEnvelope::kMaxTimeMs));
+
+    // Once swelled in, the note keeps its level (no bands closing and re-swelling)
+    for (double t = 1.0; t < 4.8; t += 0.25)
+        REQUIRE (std::abs (rmsDb (out, t, t + 0.2) - rmsDb (in, t, t + 0.2)) < 1.5);
+}
+
+TEST_CASE ("Poly lets a quiet decaying tail ring out", "[poly]")
+{
+    // Decays ~ 70 dB over 8 s, down to the level of a guitar tail before an amp sim
+    const auto in = sustainedTone (8.0, 45, 0.2f, 1.0);
+    const auto out = runEngine (in, polyParams (150.0, AttackDecayEnvelope::kMaxTimeMs));
+
+    for (double t = 1.0; t < 7.5; t += 0.5)
+        REQUIRE (std::abs (rmsDb (out, t, t + 0.2) - rmsDb (in, t, t + 0.2)) < 1.5);
+}

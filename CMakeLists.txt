@@ -52,7 +52,8 @@ if(SWELLFORM_BUILD_PLUGIN)
 
     target_sources(Swellform PRIVATE
         source/PluginProcessor.cpp
-        source/PluginProcessor.h)
+        source/PluginProcessor.h
+        source/dsp/PolyEnvelopeBank.h)
 
     target_compile_definitions(Swellform PUBLIC
         JUCE_WEB_BROWSER=0
@@ -83,7 +84,8 @@ if(SWELLFORM_BUILD_TESTS)
     add_executable(swellform_tests
         tests/EnvelopeTests.cpp
         tests/OnsetDetectorTests.cpp
-        tests/EngineTests.cpp)
+        tests/EngineTests.cpp
+        tests/PolyTests.cpp)
     target_link_libraries(swellform_tests PRIVATE swellform_dsp Catch2::Catch2WithMain)
 
     enable_testing()

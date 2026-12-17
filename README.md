@@ -33,7 +33,12 @@ Each note you play gets its own envelope, independent of notes already ringing.
 The signal (after the compressor) is analysed by about 80 filter bands, one per
 semitone from D1 (36.7 Hz) to 1 kHz, widening to quarter-octave bands by 4 kHz.
 Each band detects its own onsets and runs its own attack/decay envelope, so a new
-note restarts only the bands of its fundamental and harmonics. The gains are applied
+note restarts only the bands of its fundamental and harmonics. A band that goes quiet
+waits at the start of its envelope (closed when there is an attack, open when Attack
+is Off), so a note landing in a quiet band is shaped from its very first sample. A
+band that is still ringing restarts when its level jumps at the same moment as
+several other bands (a pluck), which stops partials beating inside one band from
+retriggering it. The gains are applied
 with two zero-latency notch-filter cascades, so there is no added latency, the
 output is exactly the input when every envelope is fully open, and exactly silent
 when every envelope is closed.

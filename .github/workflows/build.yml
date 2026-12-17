@@ -1,0 +1,76 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (VST3)
+            os: windows-latest
+            artifact: Swellform-Windows
+          - name: macOS (VST3 + AU, universal)
+            os: macos-latest
+            artifact: Swellform-macOS
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64
+
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Validate AU (auval)
+        if: runner.os == 'macOS'
+        run: |
+          COMPONENT="build/Swellform_artefacts/Release/AU/Swellform.component"
+          lipo -info "$COMPONENT/Contents/MacOS/Swellform"
+          codesign --force --deep --sign - "$COMPONENT"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$COMPONENT" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i swf || true
+          # MIDI-enabled effect, so the AU type is 'aumf' (music effect) rather than 'aufx'.
+          auval -v aumf Swf1 Swfa
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Recurse build/Swellform_artefacts/Release/VST3/Swellform.vst3 dist/
+          Copy-Item build/Swellform_artefacts/Release/Standalone/Swellform.exe dist/
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent build/Swellform_artefacts/Release/VST3/Swellform.vst3 dist/Swellform.vst3.zip
+          ditto -c -k --keepParent build/Swellform_artefacts/Release/AU/Swellform.component dist/Swellform.component.zip
+          ditto -c -k --keepParent build/Swellform_artefacts/Release/Standalone/Swellform.app dist/Swellform.app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/

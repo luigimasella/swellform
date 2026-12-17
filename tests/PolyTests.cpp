@@ -4,6 +4,7 @@
 #include "dsp/PolyEnvelopeBank.h"
 #include "dsp/SwellEngine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <random>
@@ -48,6 +49,26 @@ namespace
             wsum += w;
         }
         return 2.0 * std::abs (acc) / wsum;
+    }
+
+    /** Karplus-Strong plucked string, a closer stand-in for a guitar than a sum of sines. */
+    void addString (std::vector<float>& buf, double startSec, int midiNote, float amp, double feedback, std::mt19937& rng)
+    {
+        const int period = (int) std::lround (sr / midiToHz (midiNote));
+        std::vector<float> line ((size_t) period);
+        std::uniform_real_distribution<float> burst (-1.0f, 1.0f);
+        for (auto& v : line)
+            v = burst (rng);
+        float prev = 0.0f;
+        size_t k = 0;
+        for (size_t i = (size_t) (startSec * sr); i < buf.size(); ++i, ++k)
+        {
+            const size_t j = k % (size_t) period;
+            const float y = line[j];
+            line[j] = (float) feedback * 0.5f * (y + prev);
+            prev = y;
+            buf[i] += amp * y;
+        }
     }
 
     double db (double ratio) { return 20.0 * std::log10 (std::max (ratio, 1e-9)); }
@@ -222,4 +243,81 @@ TEST_CASE ("Switching between Mono and Poly is click-free", "[poly]")
         maxStep = std::max (maxStep, std::abs (buf[i] - buf[i - 1]));
     // A 220 Hz sine at 0.3 changes by at most ~0.0087 per sample
     REQUIRE (maxStep < 0.02f);
+}
+
+TEST_CASE ("Poly keeps catching new notes while earlier ones ring", "[poly]")
+{
+    // Regression: bands that had opened stayed open, so after a few notes nothing swelled.
+    std::mt19937 rng (3);
+    const std::vector<int> notes { 40, 45, 50, 55, 59, 64, 52, 57, 62, 67, 47, 43, 40, 45, 50, 55, 59, 64 };
+    std::vector<double> onsets;
+    std::vector<float> in ((size_t) (8.0 * sr), 0.0f);
+    for (size_t n = 0; n < notes.size(); ++n)
+    {
+        onsets.push_back (0.2 + 0.4 * (double) n);
+        addString (in, onsets.back(), notes[n], 0.25f, 0.99, rng);
+    }
+
+    PolyEnvelopeBank bank;
+    bank.prepare (sr);
+    bank.setAttackMs (300.0);
+    bank.setDecayMs (AttackDecayEnvelope::kMaxTimeMs);
+
+    std::vector<bool> caught (notes.size(), false);
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        float x[1] = { in[i] }, y[1] {};
+        bank.processFrame (x, y, 1);
+        for (size_t n = 0; n < notes.size(); ++n)
+        {
+            const auto start = (size_t) (onsets[n] * sr);
+            if (i >= start && i < start + (size_t) (0.04 * sr)
+                && bank.getBandGain (bank.nearestBand (midiToHz (notes[n]))) < 0.5f)
+                caught[n] = true;
+        }
+    }
+
+    // Each note's fundamental band is closed within 40 ms of its pluck, for nearly every note
+    // (a note whose fundamental is already a loud harmonic of a ringing note can be missed).
+    const auto count = std::count (caught.begin(), caught.end(), true);
+    REQUIRE (count >= (long) notes.size() - 2);
+}
+
+TEST_CASE ("Poly does not retrigger on a sustained chord", "[poly]")
+{
+    std::mt19937 rng (5);
+    std::vector<float> in ((size_t) (4.0 * sr), 0.0f);
+    for (int note : { 40, 47, 52, 56, 59, 64 })
+        addString (in, 0.1, note, 0.2f, 0.9995, rng);
+
+    PolyEnvelopeBank bank;
+    bank.prepare (sr);
+    bank.setAttackMs (300.0);
+    bank.setDecayMs (AttackDecayEnvelope::kMaxTimeMs);
+
+    int afterStrum = 0;
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        float x[1] = { in[i] }, y[1] {};
+        bank.processFrame (x, y, 1);
+        if (i == (size_t) (0.6 * sr))
+            afterStrum = bank.getOnsetCount();
+    }
+    REQUIRE (bank.getOnsetCount() - afterStrum <= 2);
+}
+
+TEST_CASE ("Poly decay-only lets a new note's attack through at once", "[poly]")
+{
+    PolyEnvelopeBank bank;
+    bank.prepare (sr);
+    bank.setAttackMs (AttackDecayEnvelope::kMinTimeMs);
+    bank.setDecayMs (300.0);
+
+    // Quiet bands wait fully open, so nothing has to be detected before the pick is heard
+    for (int i = 0; i < 4800; ++i)
+    {
+        float x[1] = { 0.0f }, y[1] {};
+        bank.processFrame (x, y, 1);
+    }
+    REQUIRE (bank.getBandGain (bank.nearestBand (midiToHz (52))) > 0.99f);
 }

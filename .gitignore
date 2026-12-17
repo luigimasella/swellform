@@ -13,3 +13,6 @@ _deps/
 .DS_Store
 Thumbs.db
 xcuserdata/
+
+# CI downloads
+ci-artifacts/

@@ -47,13 +47,16 @@ public:
     static constexpr float kMaxThresholdDb = -36.0f;   // SENS 0 %
     static constexpr float kMinThresholdDb = -66.0f;   // SENS 100 %
     static constexpr float kFixedSensitivity = 0.5f;   // used when Attack or Decay is off
-    static constexpr float kRiseRatio = 2.0f;          // +6 dB over the slow envelope fires
-    static constexpr float kRiseRearmRatio = 1.25f;
-    static constexpr float kSilenceRearmDb = -9.0f;    // below threshold - 9 dB re-arms the silence path
+    static constexpr float kRiseRatio = 1.5f;          // +3.5 dB within the band's rise window fires
+    static constexpr float kRiseRearmRatio = 1.1f;
+    static constexpr float kSilenceRearmDb = -9.0f;    // below threshold - 9 dB: band is quiet
+    static constexpr int kHistorySlots = 64;           // fast-envelope history, one slot per ~1 ms
+    static constexpr int kCoincidentBands = 5;         // rising bands needed at once to count as a pluck
+    static constexpr double kOnsetWindowMs = 60.0;     // after a pluck, rising bands may fire for this long
 
     /** Bandwidth x spacing products (Q * 2 * log-spacing). Larger = narrower bands, more ringing. */
-    static constexpr double kDetectQSpacing = 1.5;
-    static constexpr double kNotchQSpacing = 1.5;
+    static constexpr double kDetectQSpacing = 1.0;
+    static constexpr double kNotchQSpacing = 3.0;
 
     void prepare (double newSampleRate) noexcept
     {
@@ -69,14 +72,16 @@ public:
 
             fastAttack[(size_t) k]  = onePoleCoeff (1.0, sampleRate);
             fastRelease[(size_t) k] = onePoleCoeff (std::max (30.0, 4.0 * periodMs), sampleRate);
-            b.slowAttack  = onePoleCoeff (std::max (25.0, 3.0 * ringMs), controlRate);
-            b.slowRelease = onePoleCoeff (std::max (250.0, 6.0 * ringMs), controlRate);
+            // Compare the envelope with its value one rise-time ago (the band-pass needs ~ringMs to respond)
+            b.riseLagSlots = std::clamp ((int) std::lround (ringMs + 8.0), 10, kHistorySlots - 1);
             b.holdOffTicks = std::max (1, (int) std::lround (std::max (50.0, 4.0 * periodMs) * 0.001 * controlRate));
 
             b.env.prepare (controlRate);
         }
 
         declickCoeff = onePoleCoeff (1.0, controlRate);
+        historyStepTicks = std::max (1, (int) std::lround (controlRate * 0.001));
+        onsetWindowTicks = std::max (1, (int) std::lround (kOnsetWindowMs * 0.001 * controlRate));
         applyEnvelopeSettings();
         reset();
     }
@@ -95,7 +100,8 @@ public:
             gain[(size_t) k] = gainInc[(size_t) k] = 0.0f;
 
             auto& b = bands[(size_t) k];
-            b.slowEnv = 0.0f;
+            b.history.fill (0.0f);
+            b.parked = true;
             b.armed = b.riseArmed = true;
             b.holdOff = 0;
             b.env.reset();
@@ -106,6 +112,9 @@ public:
 
         openness = opennessInc = 0.0f;
         tick = 0;
+        historyTick = 0;
+        historyPos = 0;
+        onsetWindow = 0;
         if (! keepPendingTriggers)
             pendingTriggerAll = false;
     }
@@ -138,6 +147,9 @@ public:
     /** Restart every band's envelope (manual trigger). Takes effect at the next control tick. */
     void triggerAll() noexcept { pendingTriggerAll = true; }
 
+    /** A broadband pluck was detected elsewhere (e.g. the Mono detector): let rising bands fire. */
+    void notifyOnset() noexcept { pendingOnsetHint = true; }
+
     /** Restart the bands that hold a MIDI note's fundamental and first harmonics. */
     void triggerNote (int midiNote) noexcept
     {
@@ -150,8 +162,10 @@ public:
         }
     }
 
-    /** Process one sample frame. in and out may alias. numChannels is 1 or 2. */
-    void processFrame (const float* in, float* out, int numChannels) noexcept
+    /** Process one sample frame. in and out may alias. numChannels is 1 or 2.
+        detectIn, if given, is what the detectors listen to (e.g. the input before a
+        lookahead delay); otherwise they listen to in. */
+    void processFrame (const float* in, float* out, int numChannels, const float* detectIn = nullptr) noexcept
     {
         if (tick == 0)
             controlUpdate();
@@ -165,9 +179,10 @@ public:
         openness += opennessInc;
 
         // Detection bank on the channel sum (parallel, vectorisable)
+        const float* det = detectIn != nullptr ? detectIn : in;
         float mid = 0.0f;
         for (int ch = 0; ch < numChannels; ++ch)
-            mid += in[ch];
+            mid += det[ch];
         mid /= (float) numChannels;
 
         for (int k = 0; k < n; ++k)
@@ -244,8 +259,12 @@ private:
     struct Band
     {
         double freq = 1000.0, q = 1.0;
-        float slowAttack = 0.0f, slowRelease = 0.0f, slowEnv = 0.0f, smoothedGain = 0.0f;
+        float smoothedGain = 0.0f;
+        std::array<float, kHistorySlots> history {};
+        int riseLagSlots = 10;
         bool armed = true, riseArmed = true, pendingTrigger = false;
+        bool parked = true; // quiet band waiting for a note, held at its ready level
+        bool risingNow = false, fromSilence = false;
         int holdOff = 0, holdOffTicks = 1;
         AttackDecayEnvelope env;
     };
@@ -318,49 +337,104 @@ private:
         silenceRearm = dbToGain (db + kSilenceRearmDb);
     }
 
+    /** Gain a quiet band waits at: closed if there is an attack to swell, open if the attack is off. */
+    float readyLevel() const noexcept
+    {
+        return attackMs <= AttackDecayEnvelope::kMinTimeMs * 1.0001 ? 1.0f : 0.0f;
+    }
+
     void controlUpdate() noexcept
     {
         const bool all = pendingTriggerAll;
         pendingTriggerAll = false;
 
+        // Advance the ~1 ms history clock
+        bool writeHistory = false;
+        if (++historyTick >= historyStepTicks)
+        {
+            historyTick = 0;
+            historyPos = (historyPos + 1) % kHistorySlots;
+            writeHistory = true;
+        }
+
+        const float ready = readyLevel();
         float weighted = 0.0f, energy = 0.0f, gainSum = 0.0f;
 
+        // Pass 1: detection. A band that rises on its own is not enough to fire (two
+        // partials beating in one band would retrigger it all the time): rising bands
+        // fire only around a pluck, i.e. when several bands rise together or the
+        // broadband detector has just fired. Bands coming out of silence always fire.
+        int rising = 0;
         for (int k = 0; k < numBands; ++k)
         {
             auto& b = bands[(size_t) k];
             const float fast = fastEnv[(size_t) k];
 
-            b.slowEnv = fast + (fast > b.slowEnv ? b.slowAttack : b.slowRelease) * (b.slowEnv - fast);
+            if (writeHistory)
+                b.history[(size_t) historyPos] = fast;
+            const float before = b.history[(size_t) ((historyPos - b.riseLagSlots + kHistorySlots) % kHistorySlots)];
 
             if (b.holdOff > 0)
                 --b.holdOff;
+
             if (fast < silenceRearm)
+            {
                 b.armed = true;
-            if (fast < b.slowEnv * kRiseRearmRatio)
+                // Nothing playing in this band: park it so the next note starts from the
+                // beginning of its envelope straight away, before any detection is needed.
+                if (! b.parked && ! continuous && b.holdOff == 0)
+                {
+                    b.parked = true;
+                    b.env.reset();
+                }
+            }
+
+            const float rise = fast / std::max (before, 1.0e-9f);
+            if (rise < kRiseRearmRatio)
                 b.riseArmed = true;
+
+            b.risingNow = b.riseArmed && b.holdOff == 0 && fast > threshold && rise > kRiseRatio;
+            b.fromSilence = b.armed && b.holdOff == 0 && fast > threshold;
+            rising += b.risingNow ? 1 : 0;
+        }
+
+        if (rising >= kCoincidentBands || pendingOnsetHint)
+            onsetWindow = onsetWindowTicks;
+        pendingOnsetHint = false;
+        const bool windowOpen = onsetWindow > 0;
+        if (onsetWindow > 0)
+            --onsetWindow;
+
+        // Pass 2: envelopes and gains
+        for (int k = 0; k < numBands; ++k)
+        {
+            auto& b = bands[(size_t) k];
+            const float fast = fastEnv[(size_t) k];
 
             bool fire = all || b.pendingTrigger;
             b.pendingTrigger = false;
 
-            if (! fire && b.holdOff == 0 && fast > threshold)
+            if (! fire && (b.fromSilence || (windowOpen && b.risingNow)))
             {
-                const bool riseHit = b.riseArmed && fast > b.slowEnv * kRiseRatio;
-                if (b.armed || riseHit)
-                {
-                    fire = true;
-                    ++onsetCount;
-                }
+                fire = true;
+                ++onsetCount;
             }
 
             if (fire)
             {
                 b.armed = b.riseArmed = false;
+                b.parked = false;
                 b.holdOff = b.holdOffTicks;
                 b.env.trigger();
             }
 
+            float envLevel = 0.0f;
+            if (b.parked && ! continuous)
+                envLevel = ready;
+            else
+                envLevel = b.env.process();
+
             // ~1 ms declick on top of the per-sample linear interpolation
-            const float envLevel = b.env.process();
             b.smoothedGain = envLevel + declickCoeff * (b.smoothedGain - envLevel);
             const float target = b.smoothedGain;
             gainInc[(size_t) k] = (target - gain[(size_t) k]) * (1.0f / kControlInterval);
@@ -390,7 +464,9 @@ private:
     float threshold = 0.0f, silenceRearm = 0.0f, userSensitivity = 0.5f;
     double attackMs = 300.0, decayMs = AttackDecayEnvelope::kMaxTimeMs;
     bool continuous = false, pendingTriggerAll = false;
-    int tick = 0, onsetCount = 0;
+    int tick = 0, onsetCount = 0, historyTick = 0, historyPos = 0, historyStepTicks = 3;
+    int onsetWindow = 0, onsetWindowTicks = 1;
+    bool pendingOnsetHint = false;
 };
 
 } // namespace swell

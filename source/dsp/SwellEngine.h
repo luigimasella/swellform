@@ -129,6 +129,7 @@ public:
             if (onset.process (detector))
             {
                 envelope.trigger();
+                poly.notifyOnset(); // lets bands that are still rising fire together
                 if (! params.poly) // like the hardware's pluck LED, Mono-mode detections only
                     onsetCount.fetch_add (1, std::memory_order_relaxed);
             }
